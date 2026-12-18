@@ -53,6 +53,11 @@ const RAW_URL_FLAGS: { syntax: string; desc: string }[] = [
   { syntax: "/foo.txt", desc: "Append a filename for the downloaded file" },
 ]
 
+const HTML_URL_FLAGS: { syntax: string; desc: string }[] = [
+  { syntax: ".svg", desc: "Append an extension to render as SVG or XML instead of HTML" },
+  { syntax: "?mime=…", desc: "Override the Content-Type of the rendered paste" },
+]
+
 const DISPLAY_URL_FLAGS: { syntax: string; desc: string }[] = [
   { syntax: "?lang=js", desc: "Override syntax highlighting language" },
   { syntax: "/foo.txt", desc: "Append a filename — shown in the header and used as the download name" },
@@ -112,7 +117,9 @@ export function UploadedPanel({
   const [moreOpen, setMoreOpen] = useState<boolean>(false)
 
   const isEncrypted = Boolean(encryptionKey)
-  const isMarkdown = highlightLang === "markdown"
+  // language names as the picker offers them, aliases included
+  const isMarkdown = highlightLang === "markdown" || highlightLang === "md"
+  const isHtml = highlightLang === "html" || highlightLang === "xhtml" || highlightLang === "svg"
 
   // `hasKey`: the URL carries the decryption key, which is shown in green
   const urlInput = (label: string, value: string, labelExtra?: React.ReactNode, hasKey = false) => {
@@ -143,6 +150,38 @@ export function UploadedPanel({
         {encryptionKey && " The paste is decrypted and rendered in the browser."}
       </InfoTooltip>,
       isEncrypted,
+    )
+
+  const htmlUrlField = (pasteResponse: PasteResponse) =>
+    urlInput(
+      "HTML URL",
+      makeKeyedUrl(withPathPrefix(pasteResponse.url, "/h"), encryptionKey),
+      <UrlTooltip
+        desc={
+          <>
+            Render the paste as a web page, in a sandbox below a header naming this site. The raw URL never renders
+            HTML.
+            {encryptionKey && " The paste is decrypted and rendered in the browser."}
+          </>
+        }
+        flags={HTML_URL_FLAGS}
+      />,
+      isEncrypted,
+    )
+
+  // an encrypted paste's raw content is ciphertext, of little use to most, so it goes under "More"
+  const rawUrlField = (pasteResponse: PasteResponse) =>
+    urlInput(
+      isEncrypted ? "Raw URL (encrypted)" : "Raw URL",
+      pasteResponse.url,
+      <UrlTooltip
+        desc={
+          isEncrypted
+            ? "Returns the raw paste content — encrypted, since this paste uses client-side encryption. Decrypt it yourself with the key."
+            : "Returns the raw paste content directly, with the inferred Content-Type."
+        }
+        flags={RAW_URL_FLAGS}
+      />,
     )
 
   return (
@@ -208,18 +247,8 @@ export function UploadedPanel({
                 }
               />
               {isMarkdown && markdownUrlField(pasteResponse)}
-              {urlInput(
-                "Raw URL",
-                pasteResponse.url,
-                <UrlTooltip
-                  desc={
-                    encryptionKey
-                      ? "Returns the raw paste content — encrypted, since this paste uses client-side encryption. Decrypt it yourself with the key."
-                      : "Returns the raw paste content directly, with the inferred Content-Type."
-                  }
-                  flags={RAW_URL_FLAGS}
-                />,
-              )}
+              {isHtml && htmlUrlField(pasteResponse)}
+              {!isEncrypted && rawUrlField(pasteResponse)}
               {urlInput(
                 "Manage URL",
                 pasteResponse.manageUrl,
@@ -244,6 +273,8 @@ export function UploadedPanel({
               {moreOpen && (
                 <div id="uploaded-paste-more">
                   {!isMarkdown && markdownUrlField(pasteResponse)}
+                  {!isHtml && htmlUrlField(pasteResponse)}
+                  {isEncrypted && rawUrlField(pasteResponse)}
                   {!isEncrypted &&
                     isUrlPaste &&
                     urlInput(

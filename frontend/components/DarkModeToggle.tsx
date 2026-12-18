@@ -1,5 +1,6 @@
 import type { JSX } from "react"
-import React, { useEffect, useState, useSyncExternalStore } from "react"
+import type React from "react"
+import { useEffect, useState, useSyncExternalStore } from "react"
 import type { ButtonProps } from "./ui/index.js"
 import { Button, Tooltip } from "./ui/index.js"
 

@@ -4,13 +4,30 @@ import { getDocMarkdown, getCurlIndexMarkdown, renderDocAsHtml } from "../pages/
 import { verifyAuth } from "../pages/auth.js"
 import mime from "mime"
 import { makeEncryptedMarkdown, makeMarkdown } from "../pages/markdown.js"
+import { makeHtmlPreview } from "../pages/htmlPreview.js"
 import type { PasteMetadata, PasteWithMetadata } from "../storage/storage.js"
 import { getPaste, getPasteMetadata, metaResponseFromMetadata } from "../storage/storage.js"
 import { parsePath } from "../../shared/parsers.js"
 import { MAX_URL_REDIRECT_LEN } from "../../shared/constants.js"
 import { LIVE_PAGE_PATH } from "../../shared/live.js"
+import {
+  isDocumentMime,
+  isPlainMedia,
+  mimeEssence,
+  PLAIN_TEXT_MIME,
+  RAW_PASTE_CSP,
+  sanitizeMime,
+} from "../../shared/mime.js"
 import manifest from "../../dist/frontend/.vite/ssr-manifest.json"
-import { getAssetPaths, renderCssLinks, streamToArrayBuffer, DARK_MODE_SCRIPT, MAX_SSR_FILE_SIZE } from "../ssrUtils.js"
+import {
+  assetLinkHeader,
+  getAssetPaths,
+  renderCssLinks,
+  renderPreloadLinks,
+  streamToArrayBuffer,
+  DARK_MODE_SCRIPT,
+  MAX_SSR_FILE_SIZE,
+} from "../ssrUtils.js"
 
 type Headers = Record<string, string>
 
@@ -44,6 +61,25 @@ function pasteCacheHeader(env: Env): Headers {
 function lastModifiedHeader(metadata: PasteMetadata): Headers {
   const lastModified = metadata.lastModifiedAtUnix
   return lastModified ? { "Last-Modified": new Date(lastModified * 1000).toUTCString() } : {}
+}
+
+// Whether the client takes a gzip-encoded body, per its Accept-Encoding.
+// Cloudflare sets the header the worker sees to "br, gzip" and keeps the one
+// of the client in `cf.clientAcceptEncoding`, an empty string if there was
+// none. Without the header, the response goes to the client as is, so a
+// client such as curl without `--compressed` would get gzip bytes.
+export function acceptsGzip(request: Request): boolean {
+  const header = (request.cf?.clientAcceptEncoding as string | undefined) ?? request.headers.get("Accept-Encoding")
+  if (!header) return false
+  const qualities = new Map<string, number>()
+  for (const item of header.split(",")) {
+    const [coding, ...params] = item.split(";").map((s) => s.trim().toLowerCase())
+    const q = params.find((p) => p.startsWith("q="))
+    qualities.set(coding, q === undefined ? 1 : Number(q.slice(2)))
+  }
+  // an explicit gzip entry takes precedence over the wildcard
+  const q = qualities.get("gzip") ?? qualities.get("*") ?? 0
+  return q > 0
 }
 
 function isCurlAgent(request: Request): boolean {
@@ -96,6 +132,7 @@ async function handleStaticPages(request: Request, env: Env, _: ExecutionContext
           headers: {
             "Content-Type": "text/html;charset=UTF-8",
             ...staticPageCacheHeader(env),
+            ...assetLinkHeader(getAssetPaths(manifest, "index.html")),
           },
         })
       }
@@ -105,7 +142,8 @@ async function handleStaticPages(request: Request, env: Env, _: ExecutionContext
     }
 
     // CSR fallback: dynamically generate empty HTML shell
-    const { jsFile, cssPaths } = getAssetPaths(manifest, "index.html")
+    const assetPaths = getAssetPaths(manifest, "index.html")
+    const { jsFile, cssPaths, preloadPaths } = assetPaths
 
     return new Response(
       `<!doctype html>
@@ -116,6 +154,7 @@ async function handleStaticPages(request: Request, env: Env, _: ExecutionContext
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>${escapeHtml(env.INDEX_PAGE_TITLE)}</title>
 ${renderCssLinks(cssPaths)}
+${renderPreloadLinks(preloadPaths)}
 <script>
 ${DARK_MODE_SCRIPT}
 </script>
@@ -130,26 +169,36 @@ ${DARK_MODE_SCRIPT}
         headers: {
           "Content-Type": "text/html;charset=UTF-8",
           ...staticPageCacheHeader(env),
+          ...assetLinkHeader(assetPaths),
         },
       },
     )
   }
 
-  // Handle other static assets
-  if (path.startsWith("/assets/") || path === "/favicon.ico") {
-    const assetsUrl = url
+  // Handle other static assets: the bundles, the favicon, and the `pb` client
+  // with its completions under /cli/
+  if (path.startsWith("/assets/") || path.startsWith("/cli/") || path === "/favicon.ico") {
+    const assetsUrl = new URL(url)
     assetsUrl.pathname = path
-    const resp = await env.ASSETS.fetch(assetsUrl)
+    // the request goes through whole so the asset store sees If-None-Match
+    // and Range and answers them itself
+    const resp = await env.ASSETS.fetch(new Request(assetsUrl, request))
     if (resp.status === 404) {
       throw new WorkerError(404, `asset '${path}' not found`)
     } else {
+      // keep the store's ETag and Last-Modified for the next conditional request
+      const headers = new Headers(resp.headers)
       const pageMime = mime.getType(path) || "text/plain"
-      return new Response(await resp.blob(), {
-        headers: {
-          "Content-Type": `${pageMime};charset=UTF-8`,
-          ...staticPageCacheHeader(env),
-        },
-      })
+      headers.set("Content-Type", `${pageMime};charset=UTF-8`)
+      // A bundle's name carries a hash of its content: the URL never comes to
+      // mean something else, so the browser can keep it for good.
+      if (path.startsWith("/assets/")) {
+        headers.set("Cache-Control", "public, max-age=31536000, immutable")
+      } else {
+        headers.delete("Cache-Control")
+        for (const [k, v] of Object.entries(staticPageCacheHeader(env))) headers.set(k, v)
+      }
+      return new Response(resp.body, { status: resp.status, headers })
     }
   }
 
@@ -176,7 +225,8 @@ ${DARK_MODE_SCRIPT}
     const docMd = getDocMarkdown(lookupPath, env)
     if (docMd !== null) {
       const wantsMarkdown = isExplicitMd || isCurl
-      return new Response(wantsMarkdown ? docMd : renderDocAsHtml(docMd), {
+      const docUrl = env.DEPLOY_URL + lookupPath.replace(/\.html$/, "")
+      return new Response(wantsMarkdown ? docMd : renderDocAsHtml(docMd, docUrl), {
         headers: {
           "Content-Type": wantsMarkdown ? "text/plain;charset=UTF-8" : "text/html;charset=UTF-8",
           Vary: "User-Agent",
@@ -208,12 +258,16 @@ export async function handleGet(request: Request, env: Env, ctx: ExecutionContex
 
   const disp = url.searchParams.has("a") ? "attachment" : "inline"
 
-  // when not isHead, always need to get paste unless "m"
+  // when not isHead, always need to get paste unless "m" or "h" (the browser fetches it)
   // when isHead, no need to get paste unless "u"
-  const shouldGetPasteContent = (!isHead && role !== "m") || (isHead && role === "u")
+  const shouldGetPasteContent = (!isHead && role !== "m" && role !== "h") || (isHead && role === "u")
+
+  // the raw paste is the only response that sends the stored content as is,
+  // so only it can pass compressed content through to the client
+  const servesRawPaste = !["u", "a", "m", "h", "d"].includes(role ?? "")
 
   const item: PasteWithMetadata | null = shouldGetPasteContent
-    ? await getPaste(env, name, ctx)
+    ? await getPaste(env, name, ctx, { acceptGzip: servesRawPaste && acceptsGzip(request) })
     : await getPasteWithoutContent(env, name)
 
   // when paste is not found
@@ -221,14 +275,16 @@ export async function handleGet(request: Request, env: Env, ctx: ExecutionContex
     throw new WorkerError(404, `paste of name '${name}' not found`)
   }
 
+  // Disallowed types (HTML by default) are served as plain text; the preview
+  // page /h/<name> renders them in a sandboxed frame of its own.
   const disallowedMimes = env.DISALLOWED_MIME_FOR_PASTE as readonly string[]
-  const sanitize = (m: string) => (disallowedMimes.includes(m) ? "text/plain;charset=UTF-8" : m)
+  const sanitize = (m: string) => sanitizeMime(m, disallowedMimes)
 
   const realMime =
     url.searchParams.get("mime") ||
     (ext && mime.getType(ext)) ||
     (item.metadata.filename && mime.getType(item.metadata.filename)) ||
-    "text/plain;charset=UTF-8"
+    PLAIN_TEXT_MIME
 
   let inferred_mime = item.metadata.encryptionScheme
     ? url.searchParams.get("mime") || (ext && mime.getType(ext)) || "application/octet-stream"
@@ -272,6 +328,8 @@ export async function handleGet(request: Request, env: Env, ctx: ExecutionContex
   // handle article (render as markdown)
   if (role === "a") {
     const scheme = item.metadata.encryptionScheme
+    // the page's own address, without extension, filename or query
+    const pageUrl = `${env.DEPLOY_URL}/a/${name}`
     let page: string | null = null
     if (scheme) {
       if (shouldGetPasteContent && item.metadata.sizeBytes <= MAX_SSR_FILE_SIZE) {
@@ -279,14 +337,14 @@ export async function handleGet(request: Request, env: Env, ctx: ExecutionContex
           item.paste instanceof ArrayBuffer
             ? item.paste
             : await streamToArrayBuffer(item.paste as ReadableStream<Uint8Array>)
-        page = makeEncryptedMarkdown(`/${name}`, scheme, ciphertext)
+        page = makeEncryptedMarkdown(`/${name}`, scheme, pageUrl, ciphertext)
       } else {
         // too large to embed: the browser fetches the paste itself
         if (item.paste instanceof ReadableStream) await item.paste.cancel()
-        if (shouldGetPasteContent) page = makeEncryptedMarkdown(`/${name}`, scheme)
+        if (shouldGetPasteContent) page = makeEncryptedMarkdown(`/${name}`, scheme, pageUrl)
       }
     } else if (shouldGetPasteContent) {
-      page = makeMarkdown(await decodeMaybeStream(item.paste))
+      page = makeMarkdown(await decodeMaybeStream(item.paste), pageUrl)
     }
     return new Response(page, {
       headers: {
@@ -309,17 +367,48 @@ export async function handleGet(request: Request, env: Env, ctx: ExecutionContex
     })
   }
 
+  // handle preview page: the paste framed below a header, see pages/htmlPreview.ts
+  if (role === "h") {
+    // Asking for the preview is asking for a document. An explicit `?mime=`,
+    // extension or filename in the URL is taken as is; without one, the
+    // uploaded filename counts only if it names a document type, and
+    // anything else is rendered as HTML. The plain-text rule of the raw
+    // response does not apply: the browser fetches the paste and renders it
+    // in the frame itself.
+    let frameMime = mimeEssence(realMime) ?? "text/plain"
+    if (!url.searchParams.has("mime") && !ext && !isDocumentMime(frameMime)) frameMime = "text/html"
+    const page = makeHtmlPreview(env, {
+      name,
+      ext,
+      filename,
+      search: url.search,
+      encryptionScheme: item.metadata.encryptionScheme,
+      type: frameMime,
+    })
+    return new Response(isHead ? null : page, {
+      headers: {
+        "Content-Type": `text/html;charset=UTF-8`,
+        ...pasteCacheHeader(env),
+        ...lastModifiedHeader(item.metadata),
+      },
+    })
+  }
+
   // handle display page with SSR
   if (role === "d") {
+    // The page's own address. The extension stays, it picks the highlight
+    // language; the filename form, query and fragment do not.
+    const displayUrl = `${env.DEPLOY_URL}/d/${name}${ext ?? ""}`
     try {
       const { renderDisplayPage } = await import("../pages/display.js")
-      const page = await renderDisplayPage(env, name, filename, ext, item.paste, item.metadata)
+      const page = await renderDisplayPage(env, name, filename, ext, item.paste, item.metadata, displayUrl)
       if (page) {
         return new Response(isHead ? null : page, {
           headers: {
             "Content-Type": `text/html;charset=UTF-8`,
             ...pasteCacheHeader(env),
             ...lastModifiedHeader(item.metadata),
+            ...assetLinkHeader(getAssetPaths(manifest, "display.html")),
           },
         })
       }
@@ -331,25 +420,36 @@ export async function handleGet(request: Request, env: Env, ctx: ExecutionContex
     const pageUrl = url
     pageUrl.search = ""
     pageUrl.pathname = "/display.html"
-    const page = decode(await (await env.ASSETS.fetch(pageUrl)).arrayBuffer()).replace(
-      "{{PASTE_NAME}}",
-      name + (filename ? " / " + filename : ext ? ext : item.metadata.filename ? " / " + item.metadata.filename : ""),
-    )
+    // The name, extension and filename come from the URL or the upload: escape
+    // them, and replace with a function so that "$&"-like patterns in them are
+    // not interpreted
+    const titleName =
+      name + (filename ? " / " + filename : ext ? ext : item.metadata.filename ? " / " + item.metadata.filename : "")
+    const page = decode(await (await env.ASSETS.fetch(pageUrl)).arrayBuffer())
+      .replace("{{PASTE_NAME}}", () => escapeHtml(titleName))
+      .replaceAll("{{PAGE_URL}}", () => escapeHtml(displayUrl))
     return new Response(isHead ? null : page, {
       headers: {
         "Content-Type": `text/html;charset=UTF-8`,
         ...pasteCacheHeader(env),
         ...lastModifiedHeader(item.metadata),
+        ...assetLinkHeader(getAssetPaths(manifest, "display.html")),
       },
     })
   }
 
   // handle default
+  const essence = mimeEssence(inferred_mime) ?? "text/plain"
   const headers: Headers = {
     "Content-Type": `${inferred_mime}`,
+    // no sniffing a paste into something else
+    "X-Content-Type-Options": "nosniff",
     ...pasteCacheHeader(env),
     ...lastModifiedHeader(item.metadata),
   }
+  // Whatever the type, a raw paste may carry markup and scripts. Rendered as
+  // a document, it runs in an opaque origin with no access to this site.
+  if (!isPlainMedia(essence)) headers["Content-Security-Policy"] = RAW_PASTE_CSP
   const exposeHeaders = ["Content-Disposition"]
 
   if (item.metadata.encryptionScheme) {
@@ -370,6 +470,14 @@ export async function handleGet(request: Request, env: Env, ctx: ExecutionContex
     headers.etag = item.httpEtag
   }
 
+  // a compressed paste is sent gzip-encoded or not depending on the request
+  if (item.metadata.compressedBy) {
+    headers.Vary = "Accept-Encoding"
+  }
+  if (item.contentEncoding) {
+    headers["Content-Encoding"] = item.contentEncoding
+  }
+
   if (returnFilename) {
     const encodedFilename = encodeURIComponent(returnFilename)
     headers["Content-Disposition"] = `${disp}; filename*=UTF-8''${encodedFilename}`
@@ -382,5 +490,9 @@ export async function handleGet(request: Request, env: Env, ctx: ExecutionContex
   if (!shouldGetPasteContent) {
     headers["Content-Length"] = item.metadata.sizeBytes.toString()
   }
-  return new Response(shouldGetPasteContent ? item.paste : null, { headers })
+  return new Response(shouldGetPasteContent ? item.paste : null, {
+    headers,
+    // the body is already encoded: keep the runtime from encoding it again
+    encodeBody: item.contentEncoding ? "manual" : "automatic",
+  })
 }

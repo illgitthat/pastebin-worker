@@ -1,7 +1,7 @@
 import { createExecutionContext, env } from "cloudflare:test"
 import { afterEach, beforeEach, expect, test, vi } from "vitest"
 
-import { BASE_URL, genRandomBlob, upload, workerFetch } from "./testUtils.js"
+import { addRole, BASE_URL, genRandomBlob, upload, workerFetch } from "./testUtils.js"
 
 test("mime type", async () => {
   const ctx = createExecutionContext()
@@ -17,16 +17,40 @@ test("mime type", async () => {
   await testMime(url, "text/plain;charset=UTF-8")
   await testMime(`${url}.jpg`, "image/jpeg")
   await testMime(`${url}/test.jpg`, "image/jpeg")
-  await testMime(`${url}?mime=random-mime`, "random-mime")
-  await testMime(`${url}.jpg?mime=random-mime`, "random-mime")
-  await testMime(`${url}/test.jpg?mime=random-mime`, "random-mime")
+  await testMime(`${url}?mime=application/x-custom`, "application/x-custom")
+  await testMime(`${url}.jpg?mime=application/x-custom`, "application/x-custom")
+  await testMime(`${url}/test.jpg?mime=application/x-custom`, "application/x-custom")
+  await testMime(`${url}?mime=text/plain;charset=gbk`, "text/plain;charset=gbk")
 
   await testMime(url_pic, "image/jpeg")
   await testMime(`${url_pic}.png`, "image/png")
 
-  // test disallowed mimetypes
+  // not a mime type
+  await testMime(`${url}?mime=random-mime`, "text/plain;charset=UTF-8")
+  await testMime(`${url}?mime=`, "text/plain;charset=UTF-8")
+  await testMime(`${url}?mime=text/plain%0D%0AX-Injected:1`, "text/plain;charset=UTF-8")
+
+  // test disallowed mimetypes, matched on the lowercased `type/subtype`
+  await testMime(`${url_pic}.m3u`, "text/plain;charset=UTF-8")
+  await testMime(`${url_pic}.m3u8`, "text/plain;charset=UTF-8")
+  await testMime(`${url_pic}?mime=audio/x-mpegurl`, "text/plain;charset=UTF-8")
+  await testMime(`${url_pic}?mime=Audio/X-MPEGURL;foo=bar`, "text/plain;charset=UTF-8")
+
+  // everything a browser would show as a web page
   await testMime(`${url_pic}.html`, "text/plain;charset=UTF-8")
+  await testMime(`${url_pic}.xhtml`, "text/plain;charset=UTF-8")
+  await testMime(`${url_pic}.xml`, "text/plain;charset=UTF-8")
   await testMime(`${url_pic}?mime=text/html`, "text/plain;charset=UTF-8")
+  await testMime(`${url_pic}?mime=text/xml`, "text/plain;charset=UTF-8")
+  await testMime(`${url_pic}?mime=TEXT/HTML;charset=utf-8`, "text/plain;charset=UTF-8")
+  await testMime(`${url_pic}.rss`, "text/plain;charset=UTF-8")
+  await testMime(`${url_pic}?mime=application/atom%2Bxml`, "text/plain;charset=UTF-8")
+  await testMime(`${url_pic}?mime=text/xsl`, "text/plain;charset=UTF-8")
+  // but SVG stays an image, so <img src> keeps working
+  await testMime(`${url_pic}.svg`, "image/svg+xml")
+  // whoever asks, including a frame
+  const framed = new Request(`${url_pic}.html`, { headers: { "Sec-Fetch-Dest": "iframe" } })
+  expect((await workerFetch(ctx, framed)).headers.get("Content-Type")).toStrictEqual("text/plain;charset=UTF-8")
 })
 
 test("cache control", async () => {
@@ -157,4 +181,13 @@ test("option method", async () => {
   )
   expect(resp1.status).toStrictEqual(200)
   expect(resp1.headers.has("Allow")).toStrictEqual(true)
+})
+
+test("malformed filename encoding", async () => {
+  const ctx = createExecutionContext()
+  const url = (await upload(ctx, { c: genRandomBlob(16) })).url
+  for (const path of ["/%ZZ", "/a%"]) {
+    expect((await workerFetch(ctx, url + path)).status, path).toStrictEqual(400)
+    expect((await workerFetch(ctx, addRole(url + path, "h"))).status, path).toStrictEqual(400)
+  }
 })

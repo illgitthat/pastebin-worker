@@ -1,4 +1,5 @@
-import React, { useRef } from "react"
+import type React from "react"
+import { useRef } from "react"
 import { XIcon } from "../icons.js"
 
 export interface InputProps extends Omit<React.InputHTMLAttributes<HTMLInputElement>, "size"> {

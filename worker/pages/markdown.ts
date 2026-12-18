@@ -1,6 +1,6 @@
 import { escapeHtml } from "../common.js"
 import manifest from "../../dist/frontend/.vite/ssr-manifest.json"
-import { arrayBufferToBase64, getAssetPaths, renderCssLinks } from "../ssrUtils.js"
+import { arrayBufferToBase64, getAssetPaths, renderCssLinks, renderPreloadLinks } from "../ssrUtils.js"
 import { renderMarkdownDoc } from "../../shared/markdownDoc.js"
 import { ENCRYPTED_MARKDOWN_ID } from "../../shared/constants.js"
 
@@ -35,6 +35,15 @@ const sidebarStyles = `
      the external stylesheet arriving late can move it. */
   #${ENCRYPTED_MARKDOWN_ID} .pending-notice { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; margin: 0; padding: 0; font-size: 16px; line-height: 1.5; color: #57606a; opacity: 0; animation: pending-notice-appear 0s 0.5s forwards; }
   @keyframes pending-notice-appear { to { opacity: 1; } }
+  /* Errors of an encrypted paste, in a dialog like the one of the display page */
+  .error-dialog { box-sizing: border-box; width: calc(100% - 2rem); max-width: 28rem; padding: 1rem; border: 0; border-radius: 14px; background: #fff; color: #11181c; box-shadow: 0 10px 40px rgba(0, 0, 0, 0.2); font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
+  .error-dialog::backdrop { background: rgba(0, 0, 0, 0.5); }
+  .error-dialog h2 { margin: 0 0 0.75rem; font-size: 18px; font-weight: 600; }
+  .error-dialog p { margin: 0 0 1.25rem; color: #687076; }
+  .error-dialog .actions { display: flex; justify-content: flex-end; gap: 0.5rem; }
+  .error-dialog button { font: inherit; padding: 0.5rem 1rem; border: 0; border-radius: 12px; background: #006fee; color: #fff; cursor: pointer; }
+  .error-dialog button:hover { opacity: 0.9; }
+  .error-dialog button:focus-visible { outline: 2px solid #006fee; outline-offset: 2px; }
   .line-number-rows > span::before { content: counter(linenumber); counter-increment: linenumber; display: block; text-align: right; min-width: 1.5em; }
 `
 
@@ -44,10 +53,12 @@ interface MarkdownPage {
   description: string
   tocHtml: string
   bodyHtml: string
+  // the canonical URL of the page, for crawlers and link previews
+  url: string
 }
 
-function makeMarkdownPage({ title, description, tocHtml, bodyHtml }: MarkdownPage): string {
-  const { jsFile, cssPaths } = getAssetPaths(manifest, "pages/render/markdown.ts")
+function makeMarkdownPage({ title, description, tocHtml, bodyHtml, url }: MarkdownPage): string {
+  const { jsFile, cssPaths, preloadPaths } = getAssetPaths(manifest, "pages/render/markdown.ts")
 
   return `<!DOCTYPE html>
 <html lang='en' class='light'>
@@ -56,8 +67,11 @@ function makeMarkdownPage({ title, description, tocHtml, bodyHtml }: MarkdownPag
   <meta name='viewport' content='width=device-width, initial-scale=1, shrink-to-fit=no'>
   <title>${escapeHtml(title)}</title>
   ${description.length > 0 ? `<meta name='description' content='${escapeHtml(description)}'>` : ""}
+  <link rel='canonical' href='${escapeHtml(url)}'>
+  <meta property='og:url' content='${escapeHtml(url)}'>
   <link rel='stylesheet' href='https://pages.github.com/assets/css/style.css'>
   ${renderCssLinks(cssPaths)}
+  ${renderPreloadLinks(preloadPaths)}
   <style>${sidebarStyles}</style>
   <script id="MathJax-script" async
           src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js">
@@ -75,9 +89,9 @@ ${bodyHtml}
 `
 }
 
-export function makeMarkdown(content: string): string {
+export function makeMarkdown(content: string, url: string): string {
   const doc = renderMarkdownDoc(content)
-  return makeMarkdownPage({ ...doc, bodyHtml: doc.html })
+  return makeMarkdownPage({ ...doc, bodyHtml: doc.html, url })
 }
 
 // The server cannot read an encrypted paste, so it sends a page without
@@ -85,12 +99,13 @@ export function makeMarkdown(content: string): string {
 // URL fragment. Nothing derived from the content is in this page. A small
 // paste comes with its ciphertext, which saves a request; a large one is
 // fetched from `rawPath`.
-export function makeEncryptedMarkdown(rawPath: string, scheme: string, ciphertext?: ArrayBuffer): string {
+export function makeEncryptedMarkdown(rawPath: string, scheme: string, url: string, ciphertext?: ArrayBuffer): string {
   const embedded = ciphertext ? ` data-ciphertext="${arrayBufferToBase64(ciphertext)}"` : ""
   return makeMarkdownPage({
     title: "Encrypted paste",
     description: "",
     tocHtml: "",
+    url,
     bodyHtml:
       `<div id="${ENCRYPTED_MARKDOWN_ID}" data-src="${escapeHtml(rawPath)}" data-scheme="${escapeHtml(scheme)}"${embedded}>` +
       `<div class="pending-notice">Decrypting…</div><noscript><p>This paste is encrypted, and is decrypted with JavaScript.</p></noscript>` +
