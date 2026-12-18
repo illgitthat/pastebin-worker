@@ -46,11 +46,15 @@ Someone opens the decryption link. The browser does not send the fragment after 
 2. The page reads $\mathsf{b64}(K)$ from the fragment, decodes it, and computes $m = \mathsf{Open}_K(c)$.
 3. If the tag does not match, because the key is wrong or $c$ was changed, the page shows an error instead of any content. Otherwise it shows $m$ like any other paste.
 
+The browser may keep a fetched paste for a few minutes and answer from its cache. After an update under a fresh key, it can then hand the page the old $c$, which the new key does not open. The error therefore offers to fetch $c$ again without the cache.
+
 Without a fragment, the page reports that the paste is encrypted and offers the ciphertext for download.
 
 ### Rendering as markdown
 
 The markdown URL `/a/<name>` of a plain paste is rendered by the server. For an encrypted paste, the server sends a page that contains nothing derived from the content: a fixed title, the paste URL, the scheme label, and $c$ itself if it is at most 1 MiB. The page takes $c$ from there or fetches it from `/<name>`, computes $m = \mathsf{Open}_K(c)$ with the key from the fragment, renders $m$ with the same markdown renderer and HTML sanitizer that the server uses for plain pastes, and only then sets the title and builds the table of contents.
+
+The preview URL `/h/<name>` works the same way. The server sends a page with a header, a warning and an empty sandboxed frame; once the viewer agrees, the browser fetches $c$ from `/<name>`, computes $m$ with the key from the fragment, and puts $m$ in the frame. Only the first part of the fragment, before any `:`, is taken as the key, so a markdown link works here too.
 
 The fragment of a markdown URL is `#<key>` or `#<key>:<section>`, where `<section>` is the id of a heading. Keys never contain `:`, so the two parts are told apart without ambiguity. Every in-page link of the rendered page, including the table of contents and the heading anchors, is rewritten to `#<key>:<section>`, so following, copying or sharing a link to a section keeps the key in it.
 

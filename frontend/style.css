@@ -31,6 +31,17 @@
   --color-danger-100: #fdd0df;
 
   --radius-medium: 0.75rem;
+
+  /* a progress bar whose end is unknown */
+  --animate-progress-slide: progress-slide 1.2s ease-in-out infinite;
+  @keyframes progress-slide {
+    from {
+      left: -33%;
+    }
+    to {
+      left: 100%;
+    }
+  }
 }
 
 .dark {
@@ -83,6 +94,17 @@
   }
 }
 
+/* Line numbers drawn from the `data-lines` attribute of a single element,
+   one number per line: an element per line is slow to lay out for long
+   content, and unlike text, generated content is not found by find in page */
+.line-numbers::before {
+  content: attr(data-lines);
+  display: block;
+  white-space: pre;
+  text-align: right;
+  padding-right: 0.5em;
+}
+
 .line-number-rows {
   counter-reset: linenumber;
 }
@@ -93,6 +115,17 @@
   display: block;
   text-align: right;
   padding-right: 0.5em;
+}
+
+/* Wrapped code: a grid with one row per line, so a number stays level with
+   the first row of its line however many rows the line wraps into */
+.wrapped-lines {
+  counter-reset: linenumber;
+}
+
+.wrapped-lines > .line-number::before {
+  content: counter(linenumber);
+  counter-increment: linenumber;
 }
 
 pre::after {

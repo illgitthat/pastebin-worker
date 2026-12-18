@@ -3,7 +3,7 @@ import { Card, CardBody, CardHeader, Divider, Input, Link, Switch, Tooltip } fro
 import { verifyExpiration, verifyManageUrl } from "../utils/utils.js"
 import { verifyName, verifyPassword } from "../../shared/verify.js"
 import type { NameAvailability } from "../utils/useNameAvailability.js"
-import React from "react"
+import type React from "react"
 import { CheckIcon, InfoIcon, QuestionMarkCircleIcon, SpinnerIcon, XIcon } from "./icons.js"
 import { cardOverrides, inputOverrides, switchOverrides, tst } from "../utils/overrides.js"
 import { PASTE_NAME_LEN, PRIVATE_PASTE_NAME_LEN } from "../../shared/constants.js"

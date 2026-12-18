@@ -20,7 +20,7 @@ This is a pastebin running on Cloudflare workers. Try it on [shz.al](https://shz
 
 2. It also provides a convenient HTTP API to use. See [API reference](doc/api.md) for details. You can easily call API via command line (using `curl` or similar tools). Note that a single request body is capped at 100 MB by Cloudflare (the platform returns HTTP `413` for larger bodies before the worker runs) — for larger files, use the website or the `pb` CLI below, which transparently chunk the upload.
 
-3. [pb](/scripts) is a Python script (requires Python 3.9+ with the `requests` package) to make it easier to use on command line; it automatically switches to multipart upload above 5 MiB and shows a progress bar.
+3. [pb](/scripts) is a Python script (requires Python 3.9+ with the `requests` package) to make it easier to use on command line; it automatically switches to multipart upload above 5 MiB and shows a progress bar for slow uploads and downloads.
 
 4. [doc/skill.md](doc/skill.md) is a concise, AI-agent-oriented packaging of the API. Make it available to your coding agent so it can upload, fetch, and manage pastes via this service.
 
@@ -82,6 +82,22 @@ Costs scale primarily with: large file traffic (R2 ops + storage), high-volume r
 > [!NOTE]
 > Small pastes go to KV (not R2) to keep garbage collection cheap. KV honors per-key expiration natively, so expired pastes vanish on their own. R2 has no built-in expiration, so cleaning up expired objects would require periodically listing and scanning every object in the bucket — costly in Class A/B ops as the bucket grows.
 
+## Compression
+
+To cut the storage cost of KV and R2, the worker can compress pastes with gzip before storing them. It is off by default; turn it on in `wrangler.toml`:
+
+```toml
+COMPRESS_PASTE = true
+```
+
+> [!WARNING]
+> Turn it on only on the Workers Paid plan. Compression takes CPU time, around 10 ms per MB of content, which exceeds the 10 ms CPU limit per request of the Free plan; on the Paid plan it is billed as CPU time. Most text compresses to a half or a third of its size.
+
+- Encrypted pastes, content that does not shrink by at least 10% (media, archives and the like) and pastes uploaded in multiple parts are stored as is.
+- `R2_THRESHOLD` is compared with the compressed size, so more pastes fit in KV. Raise or lower it to trade KV storage against R2 operations.
+- A client that sends `Accept-Encoding: gzip` gets the stored content as is, with `Content-Encoding: gzip`; other clients get it decompressed, which takes some CPU time on each fetch.
+- Pastes stored before compression was turned on stay as they are, and pastes stored with it keep being served after it is turned off.
+
 ## Auth
 
 If you want a private deployment (only you can upload paste, but everyone can read the paste), add the following entry to your `wrangler.toml`.
@@ -94,7 +110,7 @@ user2 = "$2b$08$KeVnmXoMuRjNHKQjDHppEeXAf5lTLv9HMJCTlKW5uvRcEG5LOdBpO"
 
 Passwords here are hashed by bcrypt2 algorithm. You can generate the hashed password by running `./scripts/bcrypt.js`.
 
-Now every access to POST request, and every access to static pages, requires an HTTP basic auth with the user-password pair listed above. For example:
+Now every access to POST request, and every access to static pages, requires an HTTP basic auth with the user-password pair listed above. Browsers remember the credentials and would send them along with a form posted from any other site (a rendered paste included), so POST requests that a browser marks as cross-site (`Sec-Fetch-Site: cross-site`) are refused with 403; command-line clients are unaffected. For example:
 
 ```console
 $ curl example-pb.com

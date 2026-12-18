@@ -16,11 +16,17 @@ If the paste is encrypted, an `X-PB-Encryption-Scheme` header will be set to the
 
 If the paste is uploaded with a `lang` parameter, an `X-PB-Highlight-Language` header will be set to the highlight language.
 
+If the deployment stores the paste compressed and the request has `Accept-Encoding: gzip`, the stored content is returned with `Content-Encoding: gzip`, and `Vary: Accept-Encoding` is set. `Content-Length` of a `HEAD` request is always the size of the paste itself.
+
 - `?a=`: optional. Set `Content-Disposition` to `attachment` if present.
 
-- `?mime=<mime>`: optional. Specify the mime-type, suppressing the effect of `<ext>`. No effect if `lang` is specified (in which case the mime-type is always `text/html`).
+- `?mime=<mime>`: optional. Specify the mime-type, suppressing the effect of `<ext>`. No effect if `lang` is specified (in which case the mime-type is always `text/html`). A value that is not a well-formed `type/subtype`, or that is a document type (see below), is replaced by `text/plain;charset=UTF-8`.
 
 Examples: `GET /abcd?lang=js`, `GET /abcd?mime=application/json`.
+
+A raw paste may carry markup and scripts whatever its type, so the response always has `X-Content-Type-Options: nosniff`, and unless the type is plain media (`image/*`, `audio/*`, `video/*`, `font/*` except the `+xml` ones such as SVG, and `application/pdf`) it has `Content-Security-Policy: sandbox allow-scripts allow-forms allow-popups allow-modals`: rendered as a document, the paste runs in an opaque origin with no access to this site's cookies, storage or credentials. Note that `nosniff` makes browsers refuse a `text/plain` paste as a script or stylesheet; use `/<name>.js`, `/<name>.css` or `?mime=` for those.
+
+Document types (`text/html`, `text/xml`, `application/xml`, `text/xsl` and every `*/*+xml` type such as `application/xhtml+xml` or `application/rss+xml`) and the types in `DISALLOWED_MIME_FOR_PASTE` of `wrangler.toml` (by default the `m3u` playlist types) are served as `text/plain;charset=UTF-8` instead, so a raw URL never shows up as a web page. SVG stays `image/svg+xml`, so that `<img>` keeps working; opened directly, it runs in the sandbox like everything else. To render an HTML paste in a browser, use `/h/<name>`.
 
 If error occurs, the worker returns status code different from `200`:
 
@@ -48,6 +54,19 @@ If error occurs, the worker returns status code different from `302`:
 ## **GET** `/d/<name>[.<ext>]` or `/d/<name>/<filename>`
 
 Return the web page that will display the content of the paste of name `<name>`. If the paste is encrypted, a key can be appended to the URL to decrypt the paste of name `<name>` in browser.
+
+The page names its own address in a `<link rel="canonical">` and an `og:url` meta tag: `{{BASE_URL}}/d/<name>[.<ext>]`, keeping the extension (it picks the highlight language) but not the filename form or the query.
+
+If error occurs, the worker returns status code different from `200`:
+
+- `404`: the paste of given name is not found.
+- `500`: unexpected exception. You may report this to the author to give it a fix.
+
+## **GET** `/h/<name>[.<ext>]` or `/h/<name>/<filename>`
+
+Return the preview page of the paste of name `<name>`: a header naming the site, a warning listing what the paste can and cannot do, and, once the viewer agrees, the paste rendered below the header in a sandboxed iframe. Nothing of the paste is loaded before that. The browser fetches `/<name>[.<ext>]` with the same query string, decrypts it if the paste is encrypted (with a key appended to the URL like for `/d/<name>`), takes the page title from an HTML paste for the browser tab, and puts the content in the frame: HTML as `srcdoc` (with `about:srcdoc` as its base URL, so links to its own sections such as `#intro` work, while relative URLs to this site do not: link to other pastes by their full URL), other document types from the raw URL itself, or, when encrypted, from a `data:` URL of the rendered type. The paste runs in an opaque origin and cannot reach the header, this site's data, or navigate the page away.
+
+The preview always renders a document. A `?mime=`, `<ext>` or `<filename>` in the URL is taken as is. Without one, the uploaded filename decides if it names a document type (HTML, SVG, XML and the like); otherwise the paste is rendered as `text/html`, so `/h/<name>` of a paste uploaded without a filename shows it as HTML.
 
 If error occurs, the worker returns status code different from `200`:
 
@@ -88,12 +107,16 @@ Explanation of the fields:
 - `location`: String, either "KV" or "R2". Representing whether the paste content is stored in Cloudflare KV storage or R2 object storage.
 - `highlightLanguage`: Optional string. The syntax highlighting language uploaded with the `lang` form field.
 - `encryptionScheme`: Optional string. Currently only "AES-GCM" is possible. The encryption scheme used to encrypt the paste.
+- `compressedBy`: Optional string. Currently only "gzip" is possible. Present if the deployment stores the paste compressed (see `COMPRESS_PASTE`).
+- `storedBytes`: Optional integer. The size of the stored, compressed content in bytes, present along with `compressedBy`. `sizeBytes` is always the size of the paste itself.
 
 ## GET `/a/<name>`
 
 Return the HTML converted from the markdown file stored in the paste of name `<name>`. The markdown conversion follows GitHub Flavored Markdown (GFM) Spec, supported by [remark-gfm](https://github.com/remarkjs/remark-gfm).
 
 Syntax highlighting is supported by [prism.js](https://prismjs.com/). LaTeX mathematics is supported by [MathJax](https://www.mathjax.org).
+
+The page names its own address, `{{BASE_URL}}/a/<name>`, in a `<link rel="canonical">` and an `og:url` meta tag, so that crawlers and link previews refer to it rather than to the raw paste.
 
 If the paste is encrypted, the server cannot read it, so it returns a page without content, and the browser fetches the paste, decrypts it with the key in the URL fragment, and renders it. Open it as `/a/<name>#<key>`, or as `/a/<name>#<key>:<section>` to jump to the heading with id `<section>` (percent-encoded). Links inside the rendered page keep the key in the same way. See [{{BASE_URL}}/doc/paste-crypto]({{BASE_URL}}/doc/paste-crypto).
 
@@ -146,13 +169,13 @@ Request a paste without returning the body. It accepts same parameters as all `G
 
 Upload your paste. It accept parameters in form-data:
 
-- `c`: mandatory. The **content** of your paste, text or binary. The maximum allowed size is set by the deployment (`R2_MAX_ALLOWED`). The `filename` in its `Content-Disposition` will be present when fetching the paste. Note that a single Cloudflare Workers request body is capped at 100 MB — request bodies larger than that are rejected by the platform with HTTP `413 Payload Too Large` before the worker is invoked. For larger files, use the official web UI at `/` or the [`pb`](https://github.com/SharzyL/pastebin-worker/tree/goshujin/scripts) CLI, which transparently chunk the content via the multipart-upload endpoints.
+- `c`: mandatory. The **content** of your paste, text or binary. The maximum allowed size is set by the deployment (`R2_MAX_ALLOWED`). The `filename` in its `Content-Disposition` will be present when fetching the paste. Note that a single Cloudflare Workers request body is capped at 100 MB — request bodies larger than that are rejected by the platform with HTTP `413 Payload Too Large` before the worker is invoked. For larger files, use the official web UI at `/` or the [`pb`]({{BASE_URL}}/index.md) CLI, which transparently chunk the content via the multipart-upload endpoints.
 
 - `e`: optional. The **expiration** time of the paste. After this period of time, the paste is permanently deleted. It should be an integer or a float point number suffixed with an optional unit (seconds by default). Supported units: `s` (seconds), `m` (minutes), `h` (hours), `d` (days). For example, `360.25` means 360.25 seconds, and `25d` means 25 days. The actual expiration might be shorter than specified expiration due to limitations imposed by the administrator. If unspecified, a default expiration time setting is used.
 
 - `s`: optional. The **password** which allows you to modify and delete the paste. If not specified, the worker will generate a random string as password.
 
-- `n`: optional. The customized **name** of your paste. If not specified, the worker will generate a random string (4 characters by default) as the name. You need to prefix the name with `~` when fetching the paste of customized name. The name is at least 3 characters long, consisting of alphabet, digits and characters in `+_-[]*$=@,;/`.
+- `n`: optional. The customized **name** of your paste. If not specified, the worker will generate a random string (4 characters by default) as the name. You need to prefix the name with `~` when fetching the paste of customized name. The name is at least 3 characters long, consisting of alphabet, digits and characters in `+_-[]*$@,;`.
 
 - `p`: optional. The flag of **private mode**. If specified to any value, the name of the paste is as long as 24 characters. No effect if `n` is used.
 
@@ -164,17 +187,17 @@ Upload your paste. It accept parameters in form-data:
 
 ```json
 {
-  "url": "https://shz.al/abcd",
-  "manageUrl": "https://shz.al/abcd:w2eHqyZGc@CQzWLN=BiJiQxZ",
-  "expirationSeconds": 1209600,
-  "lastModifiedAt": "2025-05-01T10:33:06.114Z",
-  "createdAt": "2025-05-01T10:33:06.114Z",
-  "expireAt": "2025-05-05T10:33:06.114Z",
+  "lastModifiedAt": "2026-11-10T03:08:13.000Z",
+  "createdAt": "2026-11-10T03:08:13.000Z",
+  "expireAt": "2026-11-17T03:08:13.000Z",
   "sizeBytes": 4096,
   "location": "KV",
   "filename": "a.jpg",
   "highlightLanguage": "rust",
-  "encryptionScheme": "AES-GCM"
+  "encryptionScheme": "AES-GCM",
+  "url": "{{BASE_URL}}/abcd",
+  "manageUrl": "{{BASE_URL}}/abcd:x7wkFAHpyspi2PcxRaN7Shrh",
+  "expirationSeconds": 604800
 }
 ```
 
@@ -189,6 +212,8 @@ The remaining fields mirror the [`GET /m/<name>`](#get-mname) metadata response:
 If error occurs, the worker returns status code different from `200`:
 
 - `400`: your request is in bad format.
+- `401`: the deployment requires HTTP basic auth and the request has none, or a wrong one.
+- `403`: the deployment requires HTTP basic auth and the request is marked cross-site by the browser (`Sec-Fetch-Site: cross-site`), see the README.
 - `409`: the name is already used.
 - `413`: the request body exceeds Cloudflare's 100 MB per-request cap (returned by the platform before the worker runs), or the content exceeds the deployment's `R2_MAX_ALLOWED`.
 - `500`: unexpected exception. You may report this to the author to give it a fix.

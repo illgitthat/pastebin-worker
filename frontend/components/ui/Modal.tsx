@@ -1,4 +1,5 @@
-import React, { useEffect } from "react"
+import type React from "react"
+import { useEffect } from "react"
 
 export interface ModalProps extends React.HTMLAttributes<HTMLDivElement> {
   isOpen: boolean
@@ -21,7 +22,10 @@ export function Modal({ isOpen, onClose, children, ...rest }: ModalProps) {
   useEffect(() => {
     if (!isOpen) return
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose()
+      if (e.key === "Escape") {
+        e.preventDefault() // consumed: do not also leave fullscreen
+        onClose()
+      }
     }
     document.addEventListener("keydown", onKeyDown)
     return () => document.removeEventListener("keydown", onKeyDown)

@@ -46,7 +46,13 @@ export default defineConfig(({ mode }) => {
         // `visited` tracks manifest keys (strings), not entry objects: that
         // way the cycle guard doesn't rely on the JSON parse cache returning
         // the same object reference on repeated lookups.
+        //
+        // The same walk collects every JS chunk the entry imports statically,
+        // however deep. The page lists them as modulepreload so the browser
+        // asks for all of them at once: left to the module graph, each import
+        // level costs a round trip before the next one is even known.
         const css = new Set()
+        const preload = new Set()
         const visited = new Set()
         const walk = (key) => {
           if (!key || visited.has(key)) return
@@ -54,17 +60,22 @@ export default defineConfig(({ mode }) => {
           const e = manifest[key]
           if (!e) return
           for (const p of e.css || []) css.add(p)
-          for (const k of e.imports || []) walk(k)
+          for (const k of e.imports || []) {
+            if (manifest[k]?.file) preload.add(manifest[k].file)
+            walk(k)
+          }
         }
         walk(entryKey)
         const cssPaths = css.size > 0 ? [...css] : ["assets/style.css"]
-        return { jsFile, cssPaths }
+        return { jsFile, cssPaths, preloadPaths: [...preload] }
       }
       const slim = {
         "index.html": resolveEntry("index.html"),
         "display.html": resolveEntry("display.html"),
         // Vanilla bootstrap for the /a/<paste> markdown render page.
         "pages/render/markdown.ts": resolveEntry("pages/render/markdown.ts"),
+        // Vanilla bootstrap for the /h/<paste> preview page (encrypted pastes).
+        "pages/render/htmlPreview.ts": resolveEntry("pages/render/htmlPreview.ts"),
       }
       writeFileSync(
         resolve(import.meta.dirname, "../dist/frontend/.vite/ssr-manifest.json"),
@@ -117,8 +128,37 @@ export default defineConfig(({ mode }) => {
     }
   }
 
+  // The `pb` client and its shell completions, served at /cli/<file> for
+  // installing with curl. The script's default endpoint becomes this
+  // deployment, so a copy fetched from it works without PB_DOMAIN.
+  const cliScriptsPlugin = () => ({
+    name: "cli-scripts",
+    apply: "build",
+    generateBundle() {
+      const scriptsDir = resolve(import.meta.dirname, "../scripts")
+      const domainLine = /^DEFAULT_DOMAIN = ".*"$/m
+      const pb = readFileSync(resolve(scriptsDir, "pb"), "utf8")
+      if (!domainLine.test(pb)) throw new Error("scripts/pb: no DEFAULT_DOMAIN line to point at this deployment")
+      this.emitFile({
+        type: "asset",
+        fileName: "cli/pb",
+        source: pb.replace(domainLine, `DEFAULT_DOMAIN = ${JSON.stringify(vars.DEPLOY_URL)}`),
+      })
+      for (const f of ["_pb", "pb.fish"]) {
+        this.emitFile({ type: "asset", fileName: `cli/${f}`, source: readFileSync(resolve(scriptsDir, f), "utf8") })
+      }
+    },
+  })
+
   return {
-    plugins: [react(), tailwindcss(), transformHtmlPlugin(), ssrManifestPlugin(), hljsAliasesPlugin()],
+    plugins: [
+      react(),
+      tailwindcss(),
+      transformHtmlPlugin(),
+      ssrManifestPlugin(),
+      hljsAliasesPlugin(),
+      cliScriptsPlugin(),
+    ],
     define: {
       __WRANGLER_CONFIG__: JSON.stringify(vars),
     },
@@ -133,6 +173,7 @@ export default defineConfig(({ mode }) => {
           display: resolve(import.meta.dirname, "display.html"),
           live: resolve(import.meta.dirname, "live.html"),
           markdown: resolve(import.meta.dirname, "pages/render/markdown.ts"),
+          htmlPreview: resolve(import.meta.dirname, "pages/render/htmlPreview.ts"),
         },
       },
     },
